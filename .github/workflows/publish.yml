@@ -1,0 +1,95 @@
+name: Publish
+
+"on":
+  push:
+    branches: [main]
+    paths: [nudge]
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Publish even if the source has not changed"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  SRC_REPO: rudwhd92-netizen/aquamel.com
+
+jobs:
+  check:
+    # skipped while the repository is private
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.cmp.outputs.go }}
+      sha: ${{ steps.cmp.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare source head with last publish
+        id: cmp
+        env:
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SRC_KEY" > ~/.ssh/src_key && chmod 600 ~/.ssh/src_key
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          sha=$(GIT_SSH_COMMAND="ssh -i ~/.ssh/src_key -o IdentitiesOnly=yes" git ls-remote "git@github.com:${SRC_REPO}.git" refs/heads/main | cut -f1)
+          test -n "$sha"
+          last=$(jq -r '.src // ""' deployed.json 2>/dev/null || true)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$sha" != "$last" ] || [ "$FORCE" = "true" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; else echo "go=false" >> "$GITHUB_OUTPUT"; fi
+
+  publish:
+    needs: check
+    if: needs.check.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ needs.check.outputs.sha }}
+          ssh-key: ${{ secrets.SRC_KEY }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build
+        run: |
+          mkdir -p /tmp/b && cd /tmp/b && npm init -y >/dev/null && npm i --no-audit --no-fund html-minifier-terser@7.2.0 terser@5.51.4 clean-css@5.3.3 >/dev/null
+          cp "$GITHUB_WORKSPACE/src/tools/publish/build.mjs" /tmp/b/build.mjs
+          node /tmp/b/build.mjs "$GITHUB_WORKSPACE/src" "$GITHUB_WORKSPACE/dist"
+          rm -rf "$GITHUB_WORKSPACE/src"
+      - uses: actions/configure-pages@v4
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Record publish
+        env:
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          h=$(sha256sum dist/index.html | cut -d' ' -f1)
+          jq -n --arg src "$SHA" --arg h "$h" --arg at "$(date -u +%FT%TZ)" '{src:$src,index_sha256:$h,at:$at}' > deployed.json
+          cp dist/index.html index.html
+          git config user.name "rudwhd92-netizen"
+          git config user.email "287141483+rudwhd92-netizen@users.noreply.github.com"
+          git add deployed.json index.html
+          git commit -q -m "publish" && git pull -q --rebase && git push -q
